@@ -164,21 +164,31 @@ where the event came from — both verified by tracing the actual code:
   Each node is drained and freed **one at a time** — its overflow block released, its slot
   returned to the pool for reuse — not bulk-reset as a region `(Certain)`. So the lifetime
   is the node, and the node is recycled, not the whole queue cleared at once.
-- **Interface (script) events** don't allocate a payload region at all: the arguments ride
-  the script VM's own stack and the handler is called through a protected call (so a
-  faulting handler can't take down the fire loop). The VM stack self-cleans per invoke —
-  nothing to free `(Likely)`.
+- **Interface (script) events** allocate no payload region at all `(Certain)`. The fire
+  function copies the event's scalar payload into a **stack local** and the handler
+  arguments are pushed onto the **script VM's own stack** — scalars as copied values, and a
+  "native object" argument (a unit, a frame) as a copied VM value resolved from a registry
+  reference, *not* a raw native pointer. Each handler is then called through a **protected
+  call** (so a faulting handler can't take down the fire loop). After it returns, the VM
+  stack is rewound in place (two stack-top writes — pop results, pop the pushed args); the
+  pushed objects are owned by the VM's registry and reclaimed by its garbage collector, so
+  there is **nothing to free per event**.
 
-Either way the answer to "pointer or copy?" is: the recv bytes are **copied once** into
-the node (not referenced in place), and from there each handler reads the node by
-**pointer** — no per-listener copy. The node pool, like the client's other allocators, is
-a fixed structure wired once at startup (its handle is zero on disk, lazily initialized) —
-"fixed like everything else," just a pool rather than an arena.
+So "pointer or copy?" has two clean answers, both verified in the code:
 
-Honest boundary: the innermost script-side invoke loop (the exact instruction that calls
-each Lua handler) sits in control-flow-flattened code and was not walked line-by-line
-`(Unverified)`. That interior does not change the lifetime answer above — the node pooling
-and the copy-out-of-recv are byte-verified; only the final Lua call's exact shape is open.
+- Inbound-event path: the receive bytes are **copied once** into the pooled node (not
+  referenced in place), and from there each handler reads the node by **pointer** — no
+  per-listener copy. The node pool, like the client's other allocators, is a fixed
+  structure wired once at startup (its handle is zero on disk, lazily initialized) — "fixed
+  like everything else," a pool rather than an arena.
+- Interface-event path: arguments are **copied values** on the VM stack (objects via a
+  registry reference, still a copied VM value — not a native pointer); nothing is allocated,
+  so the "free" is just the stack rewind.
+
+Honest boundary (now narrow): the generic fire → invoke → pcall → stack-rewind path is
+byte-verified end to end. What remains open is only each *individual* event's C-side
+marshalling — exactly how a given event turns its native data into those VM pushes — which
+is event-specific and below this generic flow `(Unverified)`.
 
 One named fire became two handler calls. The producer learned nothing about the
 consumers, and the consumers never knew about each other. That decoupling is the whole

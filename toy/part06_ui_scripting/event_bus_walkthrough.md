@@ -21,7 +21,19 @@ flowchart LR
     class IN,HASH,MAP,WALK,CALL dim
 ```
 
-**Going in:** a producer fires `name = "UNIT_HEALTH"`, `payload = health=42`.
+**Going in:** a producer fires the event
+
+```
+name    = "UNIT_HEALTH"
+payload = { unit: 0xF13000..A2, newHealth: 18500, maxHealth: 20000 }
+```
+
+The important thing about the payload is that the bus never looks inside it. The bus
+routes on the **name**; the payload is opaque cargo, carried through untouched and
+handed to each handler at the end. So as we light up the stages, watch the **name**
+transform (name → id → list) while the payload just rides along — after this first
+stage we will simply call it `payload (unchanged)`.
+
 Three consumers have already registered — `unit-frame` and `combat-log` on
 `UNIT_HEALTH`, `bag-addon` on `BAG_UPDATE` — so the map already holds:
 
@@ -49,7 +61,7 @@ flowchart LR
 | | |
 |---|---|
 | **in**  | *(nothing — this is the source)* |
-| **out** | `name = "UNIT_HEALTH"`, `payload = health=42` |
+| **out** | `name = "UNIT_HEALTH"` + `payload = { unit: 0xF13000..A2, newHealth: 18500, maxHealth: 20000 }` |
 
 The producer knows only a name and a payload. It does not know who listens, or whether
 anyone does.
@@ -72,11 +84,11 @@ flowchart LR
 
 | | |
 |---|---|
-| **in**  | `name = "UNIT_HEALTH"` |
-| **out** | `id = 0x359e..` |
+| **in**  | `name = "UNIT_HEALTH"` + `payload` |
+| **out** | `id = 0x359e..` + `payload (unchanged)` |
 
-The string is hashed once to a fixed integer. From here on the bus works in integers —
-every later step is an int lookup, never a string compare.
+The **name** is hashed once to a fixed integer. From here on the bus routes in integers —
+every later step is an int lookup, never a string compare. The payload is not touched.
 
 ---
 
@@ -96,8 +108,8 @@ flowchart LR
 
 | | |
 |---|---|
-| **in**  | `id = 0x359e..` |
-| **out** | `list = [ unit-frame, combat-log ]` |
+| **in**  | `id = 0x359e..` + `payload (unchanged)` |
+| **out** | `list = [ unit-frame, combat-log ]` + `payload (unchanged)` |
 
 The id selects one listener list out of the map. `BAG_UPDATE`'s list is a different id
 and is never touched — the fire reaches only the subscribers of this exact name.
@@ -120,8 +132,8 @@ flowchart LR
 
 | | |
 |---|---|
-| **in**  | `list = [ unit-frame, combat-log ]` |
-| **out** | two pending calls, each carrying `payload = health=42`; a **busy flag** is raised on this list so any registration during the walk is deferred, not applied in place |
+| **in**  | `list = [ unit-frame, combat-log ]` + `payload (unchanged)` |
+| **out** | two pending calls, each carrying `payload (unchanged)`; a **busy flag** is raised on this list so any registration during the walk is deferred, not applied in place |
 
 ---
 
@@ -141,8 +153,11 @@ flowchart LR
 
 | | |
 |---|---|
-| **in**  | two pending calls with `payload = health=42` |
-| **out** | `unit-frame` redraws the health bar; `combat-log` records the damage; busy flag lowered, deferred queue drained (empty here) |
+| **in**  | two pending calls, each with `payload (unchanged)` |
+| **out** | each handler finally opens the payload: `unit-frame` reads `newHealth/maxHealth` and redraws the bar; `combat-log` records the change on `unit`. Busy flag lowered, deferred queue drained (empty here) |
+
+Note the payload was opaque for the entire trip and is read for the first time *here*,
+by the handlers — the bus routed on the name and never looked inside.
 
 One named fire became two handler calls. The producer learned nothing about the
 consumers, and the consumers never knew about each other. That decoupling is the whole

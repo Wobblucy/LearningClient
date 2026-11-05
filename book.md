@@ -43,6 +43,23 @@ The architecture of a client is a stable fact. The shape of a structure, the fie
 
 That focus sets the standard for how confidently the book speaks. Where a claim about the design is solid, the text states it plainly and marks it `(Certain)`. Where something is known in shape but not in full — a count still being tallied, a path understood in outline — the text says so and marks it `(Likely)`. And where a mechanism is genuinely not pinned down — a function whose body resists analysis, a routine whose behavior is still open — the book marks it `(Unverified)`, names the boundary, and stops, rather than inventing what lies behind it. An honest "how it then does this is not established" is worth more than a confident fabrication, and you will find the honest version here every time.
 
+Two boundaries hold everywhere and are worth fixing in mind before the chapters begin: the server is a black box (the book describes only what the client does, never what the server computes), and the exact byte-level layout of data on the wire or in memory is an implementation detail left aside — the architecture is the subject, not the encoding. As a quick key for the whole book:
+
+```mermaid
+flowchart LR
+    subgraph KEY["Confidence key - every claim carries one"]
+        direction TB
+        C["(Certain): design is solid, stated plainly"]
+        L["(Likely): known in shape, not yet in full"]
+        U["(Unverified): mechanism not pinned down; boundary named"]
+    end
+    subgraph BOUND["Two fixed boundaries"]
+        direction TB
+        BB["The server is a black box: only the client side is described"]
+        SCOPE["Exact byte layout (wire and memory) is out of scope: architecture, not encoding"]
+    end
+```
+
 ## What this book is, and is not
 
 A few boundaries, set now so they hold for the rest of the book.
@@ -51,7 +68,74 @@ It is **architecture, told as a narrative.** Each chapter takes one subsystem �
 
 It is **not complete, and does not pretend to be.** A codebase this size is not fully understood by anyone outside the team that wrote it. Some subsystems are mapped end to end; others are known only in outline; a few sit behind the defensive layer and are harder to reach. The chapters that follow are honest about which is which. That honesty is not a disclaimer tacked on at the edges; it is the method. The value of studying a client of this kind is that you can afford to be exactly as certain as the design evidence lets you be, and no more.
 
-The book is organized subsystem by subsystem — the containment of untrusted scripts, the packet protocol and its dispatcher, the memory allocators, the object and storage layers, the rendering backend, and the defensive machinery that wraps them. Each part can be read on its own, but they accumulate into a single picture: how a large, long-lived client holds a live world together. With that stance set, the rest of the book gets to work, one subsystem at a time.
+The book is organized subsystem by subsystem — the containment of untrusted scripts, the packet protocol and its dispatcher, the memory allocators, the object and storage layers, the rendering backend, and the defensive machinery that wraps them. Each part can be read on its own, but they accumulate into a single picture: how a large, long-lived client holds a live world together. Before the chapters take those pieces apart one at a time, here is the whole shape in a single frame — the map every later chapter hangs on:
+
+```mermaid
+flowchart TB
+    SERVER["THE GAME SERVER<br/>(black box: sends state, accepts commands)"]
+
+    subgraph NET["The Network Boundary"]
+        direction TB
+        WIRE["The wire: sockets, one connection per traffic class"]
+        SER["Serialization: decode bytes into messages"]
+        DISP["Message dispatch: route each message to a handler"]
+        WIRE --> SER --> DISP
+    end
+
+    subgraph DATA["The Object and Data Model"]
+        direction TB
+        UPD["The object-update message: apply server state"]
+        WORLD["The live object world: entities keyed by stable name"]
+        REF["Standing data tables: static reference data"]
+        UPD -->|"applies to"| WORLD
+        REF -->|"describes"| WORLD
+    end
+
+    subgraph SPINE["The Engine Spine"]
+        direction TB
+        LOOP["Per-frame loop and scheduler"]
+        BUS["Event bus and timers"]
+        LOOP --> BUS
+    end
+
+    subgraph UI["The UI and Scripting Runtime"]
+        direction TB
+        TREE["The frame tree"]
+        SCRIPT["The embedded scripting language"]
+        BRIDGE["The native-command bridge"]
+        TREE --> SCRIPT --> BRIDGE
+    end
+
+    subgraph SUBS["Supporting Subsystems / Reading the World Back"]
+        direction TB
+        AWARE["Items, social rosters, world-awareness surfaces"]
+    end
+
+    PLAYER["THE PLAYER"]
+
+    WOVEN["WOVEN THROUGH EVERY LAYER ABOVE<br/>(not a layer of their own):<br/>- The Security Model (taint): constrains every user-reachable surface<br/>- Hiding the Round-Trip (latency): speculate locally, reconcile with the server<br/>- Memory and Containers: the primitives every layer is built from"]
+
+    %% Inbound spine: server state reaches the player
+    SERVER -->|"sends state"| WIRE
+    DISP -->|"decoded into"| UPD
+    WORLD -->|"read by"| AWARE
+    AWARE -->|"drawn into"| TREE
+    SUBS -->|"shown to"| PLAYER
+
+    %% The engine spine drives the per-frame work the UI runs on
+    SPINE -->|"drives each frame"| UI
+
+    %% Outbound return path: player action goes back out
+    PLAYER ==>|"acts on"| BRIDGE
+    BRIDGE ==>|"issues command"| WORLD
+    WORLD ==>|"sends command"| DISP
+    DISP ==>|"out over"| WIRE
+
+    class WOVEN crosscut
+    classDef crosscut stroke-dasharray:5 5,fill:#f6f6f6,stroke:#888
+```
+
+With that stance set, the rest of the book gets to work, one subsystem at a time.
 
 
 
@@ -369,6 +453,45 @@ for tier in {Low, Mid, High}:          # exactly three, structural
 ```
 
 So a given tier is somewhere between two and sixty-four threads, depending on the player's hardware and settings. The exact live count is a runtime value (console-variable settings multiplied against core count) and is therefore out of scope here; the research deliberately reports the *configured limits and the clamp logic*, not a single number that would only be true of one machine. On top of the pool, the client runs several dedicated, non-pool threads for specific jobs (a watchdog, route resolution, voice, networking), each created directly rather than drawn from a tier. The practical upshot: a real session runs a dozen-plus threads, not three.
+
+Laid out in space, the anatomy makes the "not three threads" point unmistakable: the pool is three *tiers*, and each tier is itself a work ring fed to many workers, with all tiers sharing one recycle stack.
+
+```mermaid
+flowchart TB
+    MT["Main thread<br/>(runs the frame loop;<br/>submits work, never blocks on a ring)"]
+
+    subgraph POOL["The worker pool (one process-wide singleton)"]
+        direction TB
+        subgraph HIGH["High tier (2)"]
+            direction TB
+            HR["Work queue (bounded MPMC ring)"]
+            HW["N worker threads<br/>(count set at startup)"]
+            HR --> HW
+        end
+        subgraph MID["Mid tier (1)"]
+            direction TB
+            MR["Work queue (bounded MPMC ring)"]
+            MW["N worker threads<br/>(count set at startup)"]
+            MR --> MW
+        end
+        subgraph LOW["Low tier (0)"]
+            direction TB
+            LR["Work queue (bounded MPMC ring)"]
+            LW["N worker threads<br/>(count set at startup)"]
+            LR --> LW
+        end
+        RS["Shared recycle stack (free list of job objects)"]
+    end
+
+    MT -->|"submit to a tier"| HR
+    MT -->|"submit to a tier"| MR
+    MT -->|"submit to a tier"| LR
+
+    HW -.->|"return finished job"| RS
+    MW -.->|"return finished job"| RS
+    LW -.->|"return finished job"| RS
+    RS -.->|"reuse job object"| MT
+```
 
 Each tier gets its own fixed-size control block — a contiguous region holding that tier's queue, its ticket counters, and its running-worker accounting. The three blocks sit back to back in one global array, so "tier N" is just an index into that array. When the pool spins up a worker, it hands it a one-megabyte stack and a tier-and-index name like "pool High 0". A failure to create a worker is treated as fatal, which tells you the pool is considered core infrastructure, not a nice-to-have. One console variable, a per-thread-allocator toggle, when enabled gives High-tier workers a dedicated per-thread heap arena so that allocation-heavy high-priority jobs do not contend on the global allocator. (The arena exists and is installed per worker, gated on the High tier specifically (Certain); how that arena manages its blocks internally is an implementation detail beyond this discussion — see *Allocators and Object Lifetime* for the client's broader allocator machinery.)
 
@@ -1170,6 +1293,30 @@ Here is the common path, start to finish. A combat packet arrives naming its sub
 
 The honest boundary here is step four's *field data*. This chapter establishes how you get a correct, live object pointer from a GUID. It does **not** describe how that object's fields — its health, its auras, its position — are filled in from the server's bulk object-update stream. That path (the bulk object-field deserializer behind the object-update message) is a separate, heavier machine, and it is deliberately out of scope here (Unverified for this path). What the world model establishes is *where* those updates land: the object that the two-stage resolve hands back (Certain). *How* they land is that other machine's story.
 
+The resolution flow below traces that same path once more — a stable name resolving to a live object through the object manager's two-stage lookup, and the separate join from the live object's id into the standing data tables for its display and reference data.
+
+```mermaid
+flowchart TD
+    GUID["Stable name (GUID)\ntop 6 bits = type tag"]
+    OM["The object manager\n(two-stage lookup)"]
+    S1["Stage one: per-type hash table\nhash the GUID, probe, compare both halves"]
+    S2["Stage two: generational slot array\ngeneration / validity check"]
+    STALE["Return nothing\n(stale name: generation mismatch)"]
+    OBJ["Live object\nruntime fields: id, counts, flags"]
+    TABLES["Standing data tables\n(static templates)"]
+    STATIC["Display / reference data\nname, icon, quality"]
+
+    GUID -->|"type tag picks the table"| OM
+    OM --> S1
+    S1 -->|"slot reference (not a pointer)"| S2
+    S2 -->|"generation check fails"| STALE
+    S2 -->|"generation check passes (Certain)"| OBJ
+    OBJ -.->|"id keys into the tables (join is Unverified: keying, not a proven offset computation)"| TABLES
+    TABLES --> STATIC
+```
+
+The solid path is the GUID-to-live-object resolve, settled end to end. The dashed edge is the join the book reuses everywhere: the live object carries an id, and that id *keys into* the standing data tables to pull a static template. How the id maps onto a table row — whether it is a computed offset or some other lookup — is not established (Unverified); the diagram draws it as a single labeled join and no more.
+
 ## How it connects
 
 **Upstream**, the world model is fed by the inbound packet path. The receive and framing layers turn bytes into messages; the **packet dispatcher** routes each message to the subsystem handler that owns its opcode; and those handlers are the primary callers of the GUID resolve, because almost every server message names its subjects by GUID. The world model is the thing those handlers consult to turn a name into an object.
@@ -1480,6 +1627,38 @@ One clarification matters here, because it is an easy trap to fall into. There i
 
 Each heavy interface class gets its own pool, a data allocator in the client's own terms. A pool is a small structure that knows four things that matter: the fixed block size it hands out, how many blocks live in one slab, the head of a list of slabs it has grown from the heap, and the head of a *free list* of blocks currently available for reuse. The free list is intrusive: a free block stores, in its own first bytes, the address of the next free block. There is no separate index or bitmap; the free blocks themselves are the list, threaded through one another.
 
+The two-tier shape is easiest to see as a picture: the shared tagged heap at the bottom, a per-class pool sitting on top of it, and within the pool a slab carved into fixed-size cells with the free list threading the ones currently available.
+
+```mermaid
+flowchart TB
+    subgraph POOL["Per-class pool (one fixed block size)"]
+        direction TB
+        FH["free_head"]
+        subgraph SLAB["Slab (one heap allocation, carved into cells)"]
+            direction LR
+            C0["cell 0 (live)"]
+            C1["cell 1 (free)"]
+            C2["cell 2 (live)"]
+            C3["cell 3 (free)"]
+            C4["cell 4 (free)"]
+        end
+        FH -->|"points at first free cell"| C1
+        C1 -->|"next-free stored in cell"| C3
+        C3 -->|"next-free stored in cell"| C4
+        C4 -->|"end of free list"| NIL["null"]
+    end
+    subgraph HEAP["Shared tagged heap (bottom tier)"]
+        direction TB
+        HDR["16-byte tagged header per block, then usable memory"]
+    end
+    POOL -->|"grow: one heap allocation when free list is empty"| HEAP
+
+    ALLOC["acquire: pop free_head"] -.->|"recycle (LIFO)"| POOL
+    FREEOP["release: push cell back onto free_head"] -.->|"recycle (LIFO)"| POOL
+```
+
+The live cells hold constructed objects; the free cells hold nothing but the pointer to the next free cell. Acquiring pops a cell off the free list and hands it to a constructor; releasing pushes a dead object's cell back onto the same list, to be reused rather than returned to the heap. The heap underneath is reached only on the grow edge, when the free list is empty.
+
 Acquiring a block is a decision with two branches:
 
 ```
@@ -1717,6 +1896,31 @@ The inventory is settled to differing degrees, and the chapter marks which is wh
 ## Design takeaway
 
 **Standardise the primitive, vary the container.** Rather than let every author pick a hash, the client settled on one well-tested finalizer (`fmix64`), used its narrower sibling (`fmix32`) for the one place that needed a 32-bit key, and reserved a genuinely different function (FNV-1a) only for the one case, case-insensitive strings, where the integer mixer simply does not fit. Three hashing styles (chaining, structure-of-arrays chaining, open addressing) choose different collision strategies for different cache and deletion needs, but they draw from the same two-line mixer. Standardising the hashing primitive is what makes the client's hashed subsystems uniform: one mixer to reason about, and a container family you can name from its hash.
+
+The same discipline runs across both data-structure chapters: a single well-chosen container per access need rather than a bespoke structure per problem. Mapping each container in the zoo to the one access pattern it was picked for shows how little overlap there actually is.
+
+```mermaid
+flowchart TB
+    subgraph NEED1["Need: keyed lookup (find by key, fast)"]
+        C1["Pointer-chained hash map: default integer-keyed map; head-insert chains, load-factor doubling"]
+        C2["Case-insensitive string map: same chained shape, string keys folded A-Z to a-z (FNV-1a)"]
+        C3["Struct-of-arrays hash map: chain links in a parallel index array; cache-dense, 32-bit keys"]
+        C4["Open-addressed hash: inline entries, triangular probing; no per-node allocation"]
+    end
+    subgraph NEED2["Need: ordered iteration (sorted walk, ranges)"]
+        C5["Red-black tree: balanced ordered map and set; in-order traversal, per-node erase"]
+    end
+    subgraph NEED3["Need: stable handle with reuse (safe references)"]
+        C6["Generational slot-map: index plus generation; a stale handle fails closed to NULL"]
+    end
+    subgraph NEED4["Need: intrusive membership (thread together, no node alloc)"]
+        C7["Intrusive thread-safe list family: link field lives inside the element at a compile-time offset"]
+    end
+    subgraph NEED5["Need: append-heavy sequence (grow and iterate)"]
+        C8["Grown dynamic vector: pointer, count, capacity; reallocates on growth"]
+    end
+    NEED1 --- NEED2 --- NEED3 --- NEED4 --- NEED5
+```
 
 
 
@@ -2108,6 +2312,32 @@ To decide **stacking**, the engine reads the button's strata band first — butt
 To **name** the button for an error message or a lookup, the engine makes the virtual `GetName` call, which reads the name pointer off the button; if the button was created anonymously the pointer is null and the caller falls back to the frame's type name. And to find all of the button's own children — its icon, its cooldown swipe, its hotkey label — the engine walks the button's child list, converting each embedded node back to its owning child frame.
 
 Every one of those reads is a field this chapter has named. The walk is not hypothetical: the parent-climb, the child-list traversal, and the frame-level-plus-one rule are each how the engine's own routines work (Certain).
+
+Drawn out, that same button-in-a-bar example is just a slice of the one big tree, each edge a parent-to-child link and each leaf a node that scripts and events can attach to:
+
+```mermaid
+flowchart TD
+    root["Root (top) frame"]
+    win["Main UI window (top-level, hidden hides the branch)"]
+    bar["Action bar (container frame)"]
+    btn1["Action button 1"]
+    btn2["Action button 2"]
+    icon["Icon (texture region)"]
+    cd["Cooldown swipe (child frame)"]
+    hotkey["Hotkey label (text region)"]
+    onclick["OnClick script attached to this node"]
+    onevent["OnEvent handler attached to this node"]
+
+    root --> win
+    win --> bar
+    bar --> btn1
+    bar --> btn2
+    btn1 --> icon
+    btn1 --> cd
+    btn1 --> hotkey
+    btn1 -.->|"script"| onclick
+    btn1 -.->|"event"| onevent
+```
 
 ## How it connects
 
@@ -2852,6 +3082,33 @@ None of these is a case of the client hiding its behavior; all three are ordinar
 
 **One fire, two kinds of consumer, selected by a type tag** — plus the discipline of entering a known execution context before handing control to the untrusted one. The client could have built two parallel input systems, one for engine commands and one for addon bindings. Instead it built a single binding table and a single dispatcher, and pushed the native-versus-scripted decision down to a one-field branch at the very last step. Engine commands pay nothing for the scripting machinery they do not use (a direct call, no interpreter, no taint bookkeeping); scripted bindings get the full governed path for free, reusing the exact registry and `pcall` plumbing that frame scripts already use. It is the same lean the packet dispatcher took — maximize sharing of the common machine, isolate the special case to a single cheap branch — applied to the seam where a human finger meets untrusted code.
 
+The diagram below traces one raw input event from the OS queue through the route that resolves it to a binding, and shows the two binding types converging on the single terminal fire where the scripted branch meets the taint gate.
+
+```mermaid
+flowchart TD
+    OS["OS event queue (SDL): key or mouse event dequeued on main thread"]
+    OS --> KIND{"What kind of event?"}
+
+    KIND -->|"pointer (mouse)"| HIT["Resolve target frame: hit-test screen x,y against the frame tree (Unverified: internal descent not walked)"]
+    KIND -->|"key / gamepad button"| TOK["Fold key plus modifiers into a key-token string, then look up in binding tables (base then override stack)"]
+
+    TOK --> RESOLVE["Resolved binding node carries a type tag"]
+
+    RESOLVE --> FORK{"Type tag"}
+
+    FORK -->|"hardcoded engine command"| NATIVE["Native C function pointer"]
+    FORK -->|"scripted / interface-script binding"| SCRIPT["Lua handler closure (shared registry table)"]
+
+    HIT -->|"always a frame script (Lua)"| SCRIPT
+
+    NATIVE --> ENGINE["Direct C++ call: no interpreter, no taint bookkeeping"]
+    SCRIPT --> CTX["Enter known execution context (owner, aspect, recursion depth), then pcall the closure"]
+
+    CTX --> GATE["Taint gate decides allowed vs refused (enforcement chapter)"]
+```
+
+The two routes converge on the same Lua invoke machinery (push a shared-registry ref and pcall), but only the key route passes through the native-vs-scripted type-tag fork: a pointer hit always fires a frame's Lua script, never a hardcoded native command. The native branch (key route only) is a direct C++ call with no interpreter and no taint bookkeeping; the scripted branch (both routes) enters the governed execution context before the pcall and leads into the taint gate. The pointer route's "resolve target frame" step is drawn as one node and marked Unverified because the chapter treats the internal screen-position-to-topmost-frame descent as located but not walked; the type-tag fork and the scripted/native split are settled.
+
 
 
 # Scripts, Hooks, and the Life of a Click
@@ -2977,6 +3234,51 @@ The interface has a standing problem: most of what it needs to react to does not
 
 That is a classic publish/subscribe problem, and the client solves it the classic way: a named-event bus. Producers raise a **named game event** — the unit-health-changed event, the bag-contents-changed event, the entering-world event, and hundreds more — without knowing or caring who is listening. Consumers *subscribe* to the events they care about by name. The bus sits in the middle and does the matching: when an event fires, it finds exactly the set of listeners that registered for that event and runs each one. The producer is decoupled from the consumer; adding a new addon that cares about the bag-contents-changed event costs the code that fires it nothing.
 
+Seen from above, the bus is the one hub the whole client talks through: every producer of game facts raises names into it, and every interested piece of the interface subscribes out of it, with neither side ever naming the other.
+
+```mermaid
+flowchart LR
+    subgraph producers["Producers (raise named events)"]
+        P1["combat"]
+        P2["movement"]
+        P3["inventory / bags"]
+        P4["spellcast"]
+        P5["chat"]
+        P6["group roster"]
+        P7["zone / world state"]
+    end
+
+    subgraph bus["The event bus (hashed-event-id registry)"]
+        B1["event name hashed to an event id"]
+        B2["id maps to that event's listener list"]
+        B1 --> B2
+    end
+
+    subgraph subscribers["Subscribers (registered for events)"]
+        S1["unit-frame handler"]
+        S2["bag-addon handler"]
+        S3["chat-window handler"]
+        S4["map / minimap handler"]
+        S5["boss-timer addon handler"]
+    end
+
+    P1 --> B1
+    P2 --> B1
+    P3 --> B1
+    P4 --> B1
+    P5 --> B1
+    P6 --> B1
+    P7 --> B1
+
+    B2 --> S1
+    B2 --> S2
+    B2 --> S3
+    B2 --> S4
+    B2 --> S5
+```
+
+Producers do not know subscribers; both sides meet only at the hashed event id in the middle, and that indirection is the entire point of the bus. The detailed mechanism of a single fire — how one event id reaches one listener list and is walked safely — is the next section's diagram; this one is the whole nervous system at a glance.
+
 Be precise about which "events" this chapter is about, because the client has two separate things that both get called events, and conflating them is the easiest mistake to make here. **This chapter is about game events**: the named announcements above, delivered through the bus this book calls *the UI event bus*. It is **not** about the per-frame *script handlers* — `OnClick`, `OnMouseDown`, `OnEnter` — that fire when a specific widget is interacted with. Those belong to a frame, are keyed by the frame's object and a script-type id, and are dispatched through an entirely different table and a different hash; the input chapter covers them. The two systems even meet in one place: a frame's `OnEvent` script handler is what *runs* when a game event the frame subscribed to is delivered. But the subscription-and-delivery machinery — how a frame comes to be on the list for the unit-health-changed event in the first place, and how the bus finds that list when the event fires — is this chapter's subject, and it is a different mechanism entirely.
 
 ## The mechanism
@@ -3088,6 +3390,20 @@ deferred_queue.add(event, token, handler, op):
             else:           cancel(e);     # register vs unregister: annihilate the pair
                             return
     queue.append( {token, handler, op} )  # new: enqueue it
+```
+
+The whole guard is one branch on the list's deferral flag plus a drain when it clears:
+
+```mermaid
+flowchart TD
+    A["register or unregister a listener"] --> B{"is this list's deferral flag raised?"}
+    B -- "no (not dispatching)" --> C["mutate the live list now (dedup-append, or swap-remove)"]
+    B -- "yes (bus is walking this list)" --> D{"same token already in the deferred queue?"}
+    D -- "no" --> E["enqueue token, handler, opcode"]
+    D -- "opposite opcode" --> F["annihilate the pair (swap-to-last); nothing to apply"]
+    D -- "same opcode" --> G["ignore the duplicate request"]
+    H["dispatch of this list finishes; flag clears"] --> I["drain the deferred queue: apply each remembered register or unregister"]
+    I --> C
 ```
 
 ### What the guard proves about dispatch
@@ -3450,6 +3766,24 @@ Follow two lines through the front end, start to finish.
 4. The send tail loads the realm-connection singleton, points at the built message, and calls the shared send sink, which packages and length-prefixes the message for the socket. The message's opcode rode along inside its type-descriptor; it was never written as an inline literal.
 
 And the return: when the server echoes the guild line (or carries someone else's), the inbound handler decodes it into an inbound chat-event structure and fires the guild-channel chat-message event, the numeric id `murmur3_h1("CHAT_MSG_GUILD")`, onto the event bus. The listener list for that id is walked; a chat frame's `OnEvent` handler reads the line's sender, text, and type through the chat-line accessors and prints it into the window.
+
+The whole front end, both forks and the inbound return, fits on one page: a typed line pivots on its first character, a slash command resolves locally while a chat message passes the taint gate on its way to the server, and inbound chat comes back as an event shown in the window.
+
+```mermaid
+flowchart TD
+    A["Typed line submitted"] --> B{"First character"}
+    B -->|"leading slash"| C["Parse command token"]
+    C --> D["Look up in secure-command table"]
+    D --> E["Dispatch to handler (local effect)"]
+    B -->|"anything else"| F["Treat as chat message"]
+    F --> G{"Taint gate (send is protected)"}
+    G -->|"allowed"| H["Send path: build message"]
+    G -->|"refused"| I["Dropped, single warning"]
+    H --> J["Out to the server"]
+
+    K["Chat message arrives from server"] --> L["Fire chat-message event"]
+    L --> M["Shown in chat window"]
+```
 
 ## How it connects
 
@@ -4289,7 +4623,7 @@ Strip away the detail and the client's relationship with the server is a single 
 flowchart TB
     server(["server"])
 
-    subgraph inbound["inbound (server &rarr; client)"]
+    subgraph inbound["inbound (server to client)"]
         direction TB
         recv["recv (plaintext)"]
         framing["framing / reassembly"]
@@ -4299,7 +4633,7 @@ flowchart TB
         recv --> framing --> dispatch --> handler --> world
     end
 
-    subgraph outbound["outbound (client &rarr; server)"]
+    subgraph outbound["outbound (client to server)"]
         direction BT
         builder["native command builder"]
         encode["encode (Stream_Write*)"]
@@ -5227,6 +5561,22 @@ The loop is identical across the subsystems. What differs, and what makes each s
 
 If you take one sentence from this part, take that last one. The naive instinct is to smooth the *value*: slide the avatar over, blend the health number toward the truth. This client almost never does. It corrects the value crisply and spends its smoothing elsewhere, in the presentation layer or in the arrival timeline. The design essay *Snap, Don't Slide* draws that out in full.
 
+Seen together, the four live subsystems are one trick with four dials turned to different settings; each dial names what it predicts, how it reconciles, and the feel that policy buys.
+
+```mermaid
+graph TD
+    T["The shared trick: act on a local guess, reconcile with the server"]
+    T --> H["Health<br/>SNAP<br/>predict: health down on a hit<br/>reconcile: overwrite with truth, no blend<br/>feel: the bar reacts the instant you are hit"]
+    T --> C["Cast<br/>COMMIT / ROLLBACK<br/>predict: the cast starts locally<br/>reconcile: confirm or retract by cast GUID<br/>feel: the cast bar begins before the server answers"]
+    T --> M["Own movement<br/>INTEGRATE<br/>predict: dead-reckon position forward each frame<br/>reconcile: fold in the server correction<br/>feel: you move the frame you press a key"]
+    T --> R["Remote movement<br/>DE-JITTER / EASE<br/>predict: nothing of your own<br/>reconcile: buffer, render in the past, ease to each target<br/>feel: other players glide instead of teleporting"]
+
+    classDef trick fill:#1f2d3d,stroke:#4a6fa5,color:#ffffff
+    classDef dial fill:#22313f,stroke:#5b8a72,color:#ffffff
+    class T trick
+    class H,C,M,R dial
+```
+
 ## The recurring signature
 
 One deeper structural fact ties all of this together, and it deserves naming on its own because it recurs in every subsystem. Across health, casts, and movement, the **authoritative value is brought into line by a server-driven inbound path**: the binding that pulls the server's answer off the wire and promotes it onto the object. That path is, in each case, reached through runtime-bound, reflection-walled machinery, so the exact store is an implementation detail beyond this discussion; what is certain in each case is its *effect*. The client's **speculative mirror**, by contrast, is ordinary, locally-written code: a predicted-health field, a preemptive cast slot, a predicted-position vector, all scribbled on freely by plain client logic.
@@ -5522,6 +5872,35 @@ caster.authoritativeSpellId = 0         caster.authoritativeSpellId = spellId
 caster.predictStart = now()             caster.authStart = now()
 caster.predictEnd   = now()+castTime    caster.authEnd   = now()+castTime
 applyVisual(caster, spellId)            applyVisual(caster, spellId)     # same helper
+```
+
+The whole loop collapses to one picture: the client preempts on its own clock, sends the request, and then the server's answer forks the speculation into a commit or a rollback, both matched back to the speculative cast by the same cast GUID.
+
+```mermaid
+sequenceDiagram
+    participant Player
+    participant Client as "Client (own clock)"
+    participant Server as "Server (authoritative)"
+
+    Player->>Client: "presses cast"
+    Note over Client: "PREEMPT on client clock"
+    Client->>Client: "cast bar / cooldown / GCD begin now (no packet)"
+    Client->>Client: "write speculative cast, stamp cast GUID"
+    Client->>Server: "send cast request (carries cast GUID)"
+
+    Server-->>Client: "answer (cast-success OR cast-failed)"
+
+    alt "cast-success message"
+        Note over Client: "find speculative cast by cast GUID"
+        Client->>Client: "SET confirm bit"
+        Note over Client: "confirm bit SET -> flush gate opens"
+        Client->>Client: "COMMIT: promote speculative to authoritative (mirror swap)"
+    else "cast-failed message"
+        Note over Client: "find speculative cast by cast GUID"
+        Client->>Client: "SET confirm bit"
+        Note over Client: "confirm bit SET -> flush gate opens"
+        Client->>Client: "ROLLBACK: tear down cast bar, retract predicted cooldown"
+    end
 ```
 
 ## Worked example: one cast, pressed and confirmed
@@ -5858,6 +6237,43 @@ renderable(evt)  = (now >= applyTime)
 Two further wrinkles show the design's care. An event whose own timestamp is already older than the clock is first pulled up to the clock (the `max(evt.timestamp, now)` above), treated as "arrived now," never scheduled in the past. And a per-unit reset path exists: if a unit's sequence numbers jump wildly (the research gate is a sequence delta over ten thousand), the client re-baselines that unit's offset state from scratch rather than trust a stale estimate, a fresh start, not a load of any stored constant.
 
 The consequence is the headline: **each remote unit is rendered on its own small, self-tuned delay.** A unit on a clean connection effectively plays near-live; a unit whose stream is jittery gets a little more hold, up to the +200 ms ceiling, enough to let the buffer absorb the unevenness. The offset can even go negative, down to −500 ms, meaning the client may treat a late-stamped event as already due and render slightly ahead of it. Forty units can each have forty different offsets. There is no single interpolation-delay knob because the design never needed one.
+
+The whole path reads as a single timeline, bursty and uneven going in, steady and smooth coming out; the diagram below traces one remote unit's updates from the jittery wire, through the per-unit queue and the self-tuned apply-time gate, to the converging ease-out the eye actually sees.
+
+```mermaid
+flowchart LR
+    subgraph IN["Bursty in: uneven arrivals"]
+        A1["update @ 60 ms gap"]
+        A2["update @ 140 ms gap"]
+        A3["update @ 90 ms gap"]
+    end
+
+    Q["Per-unit time-ordered queue<br/>(each update stamped, inserted by timestamp)"]
+
+    subgraph OFF["Self-tuned apply-time offset"]
+        S["sample = timestamp minus local clock"]
+        R["push into 32-sample ring<br/>take running minimum"]
+        C["clamp to window<br/>[-500 ms, +200 ms]"]
+    end
+
+    G{"Gate: is local clock at<br/>max(timestamp, now) plus offset?"}
+    HOLD["Hold in queue<br/>(still in the future)"]
+    REL["Release on schedule<br/>(steady cadence out)"]
+    EASE["Ease-out toward target<br/>frac to 0: converge exactly, no snap"]
+    OUT["Smooth out: rendered motion"]
+
+    A1 --> Q
+    A2 --> Q
+    A3 --> Q
+    Q --> S --> R --> C
+    C --> G
+    Q --> G
+    G -->|"not yet due"| HOLD
+    HOLD -.->|"re-checked next frame"| G
+    G -->|"due"| REL
+    REL --> EASE --> OUT
+```
+
 
 Here the scope boundary must be restated plainly. Everything just described is the **client's own clock-and-timestamp arithmetic**, and it is certain (Certain): which clock `now` is, how the per-unit offset is formed as a 32-sample sliding minimum, the `[-500, +200]` clamp, the `max(evt.timestamp, now) + offset` apply-time, the renderable test. What is **not** known, and not claimed, is how `evt.timestamp` relates to real server or world time, what the true network latency is, or whether the offset equals the real clock skew or merely the lowest-jitter transport sample. The client never forms "true server time" or "staleness versus reality"; the server is simply not part of it. The model lives entirely in the client's local clock space.
 

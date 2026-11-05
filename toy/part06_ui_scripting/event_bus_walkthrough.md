@@ -1,83 +1,165 @@
-# Walkthrough: one event flowing through the bus
+# Walkthrough: one event lighting up the bus, stage by stage
 
-*Companion to the chapter **The Event System**. This traces a single fired event
-through the hub, one step at a time, showing what the value looks like at each hop.
-Nothing here runs — read it top to bottom and watch the event become a set of handler
-calls.*
+*Companion to the chapter **The Event System**. Here is the whole bus as one graph.
+We put an event in at the left and walk it across, lighting one stage at a time and
+showing what the value looks like **entering** that stage and **leaving** it. Scroll
+down to watch the piece travel the graph.*
 
-## The setup
+## The system
 
-Before anything fires, three consumers have subscribed. None knows the others exist;
-each just registered a handler for a named event:
-
-| Subscriber | Registered for | Handler does |
-|---|---|---|
-| unit-frame | `UNIT_HEALTH` | redraw the health bar |
-| combat-log | `UNIT_HEALTH` | record the damage |
-| bag-addon | `BAG_UPDATE` | refresh bag slots |
-
-Registration has already built the bus's one data structure — a map from **event id**
-to a **listener list**:
-
-| Event id (hashed name) | Listener list |
-|---|---|
-| `hash("UNIT_HEALTH")` → `0x359e…` | [ unit-frame, combat-log ] |
-| `hash("BAG_UPDATE")` → `0xef63…` | [ bag-addon ] |
-
-## The flow: a producer fires `UNIT_HEALTH` with `health=42`
-
-A producer somewhere in the engine calls `fire("UNIT_HEALTH", health=42)`. It does
-**not** name a recipient. Follow the value:
-
-| Step | What happens | The value / state at this point |
-|---|---|---|
-| 0 | A producer fires by **name** | `name = "UNIT_HEALTH"`, `payload = health=42` |
-| 1 | The name is **hashed** to a stable integer id (once) | `id = 0x359e…` |
-| 2 | The id **indexes the map** — an integer lookup, not a string compare | `list = [ unit-frame, combat-log ]` |
-| 3 | The bus raises the list's **busy flag** (re-entrancy guard on) | `busy = true` |
-| 4 | **Deliver** to listener 1 | `unit-frame.handler(health=42)` → "redraw health bar" |
-| 5 | **Deliver** to listener 2 | `combat-log.handler(health=42)` → "record damage" |
-| 6 | List fully walked; **lower the busy flag** | `busy = false` |
-| 7 | **Drain** any mutations deferred during the walk | pending queue empty → nothing to do |
-
-The producer learned nothing about who ran. The two handlers ran without knowing each
-other. That decoupling is the entire point: the bus turned one named fire into two
-handler calls, keyed only by a hashed id.
+The bus has one job: turn an event fired **by name** into calls on whoever registered
+for that name. Its whole structure is a map from a hashed id to a listener list. Here
+is the graph the event will travel (nothing lit yet):
 
 ```mermaid
 flowchart LR
-    P["producer fires<br/>name=UNIT_HEALTH<br/>payload=health=42"] --> H["hash the name<br/>id = 0x359e.."]
-    H --> M["index the map by id<br/>list = [unit-frame, combat-log]"]
-    M --> D1["deliver -> unit-frame<br/>redraw health bar"]
-    M --> D2["deliver -> combat-log<br/>record damage"]
+    IN["event fired<br/>(name + payload)"] --> HASH["hash the name"]
+    HASH --> MAP["index the id in the id-to-list map"]
+    MAP --> WALK["walk the listener list"]
+    WALK --> CALL["call each handler"]
+    classDef dim fill:#f4f4f4,stroke:#bbb,color:#888
+    class IN,HASH,MAP,WALK,CALL dim
 ```
 
-## The interesting step: a listener mutates the list mid-flow
+**Going in:** a producer fires `name = "UNIT_HEALTH"`, `payload = health=42`.
+Three consumers have already registered — `unit-frame` and `combat-log` on
+`UNIT_HEALTH`, `bag-addon` on `BAG_UPDATE` — so the map already holds:
 
-Now suppose one subscriber, on being delivered the event, **subscribes a new listener
-while the bus is still walking the list**. This is the case that would corrupt a naive
-bus (you cannot append to a list you are iterating). Watch the guard handle it:
+```
+0x359e..  (UNIT_HEALTH) -> [ unit-frame, combat-log ]
+0xef63..  (BAG_UPDATE)  -> [ bag-addon ]
+```
 
-| Step | What happens | The value / state at this point |
-|---|---|---|
-| 0 | Fire `UNIT_HEALTH` again | `list = [ unit-frame, combat-log, boss-timer ]`, `busy = true` |
-| 1 | Deliver to unit-frame, combat-log | (as before) |
-| 2 | Deliver to **boss-timer** — whose handler calls `register(UNIT_HEALTH, late-one)` | a mutation arrives **during** the walk |
-| 3 | Bus sees `busy = true` → **defers** the add instead of mutating the live list | `pending = [ ("add", late-one) ]` |
-| 4 | Walk finishes; `busy = false` | the list the loop walked was never touched |
-| 5 | **Drain** the pending queue → apply the deferred add | `list = [ unit-frame, combat-log, boss-timer, late-one ]` |
+---
 
-The list being iterated was never modified underneath the loop; the change took effect
-only once delivery finished. The next fire will include `late-one`.
+### Stage 1 — the event enters, fired by name
+
+```mermaid
+flowchart LR
+    IN["event fired<br/>(name + payload)"] --> HASH["hash the name"]
+    HASH --> MAP["index the id in the id-to-list map"]
+    MAP --> WALK["walk the listener list"]
+    WALK --> CALL["call each handler"]
+    classDef dim fill:#f4f4f4,stroke:#bbb,color:#888
+    classDef lit fill:#ffe9a8,stroke:#d49a00,stroke-width:3px,color:#000
+    class HASH,MAP,WALK,CALL dim
+    class IN lit
+```
+
+| | |
+|---|---|
+| **in**  | *(nothing — this is the source)* |
+| **out** | `name = "UNIT_HEALTH"`, `payload = health=42` |
+
+The producer knows only a name and a payload. It does not know who listens, or whether
+anyone does.
+
+---
+
+### Stage 2 — the name is hashed to an id
+
+```mermaid
+flowchart LR
+    IN["event fired<br/>(name + payload)"] --> HASH["hash the name"]
+    HASH --> MAP["index the id in the id-to-list map"]
+    MAP --> WALK["walk the listener list"]
+    WALK --> CALL["call each handler"]
+    classDef dim fill:#f4f4f4,stroke:#bbb,color:#888
+    classDef lit fill:#ffe9a8,stroke:#d49a00,stroke-width:3px,color:#000
+    class IN,MAP,WALK,CALL dim
+    class HASH lit
+```
+
+| | |
+|---|---|
+| **in**  | `name = "UNIT_HEALTH"` |
+| **out** | `id = 0x359e..` |
+
+The string is hashed once to a fixed integer. From here on the bus works in integers —
+every later step is an int lookup, never a string compare.
+
+---
+
+### Stage 3 — the id indexes the map
+
+```mermaid
+flowchart LR
+    IN["event fired<br/>(name + payload)"] --> HASH["hash the name"]
+    HASH --> MAP["index the id in the id-to-list map"]
+    MAP --> WALK["walk the listener list"]
+    WALK --> CALL["call each handler"]
+    classDef dim fill:#f4f4f4,stroke:#bbb,color:#888
+    classDef lit fill:#ffe9a8,stroke:#d49a00,stroke-width:3px,color:#000
+    class IN,HASH,WALK,CALL dim
+    class MAP lit
+```
+
+| | |
+|---|---|
+| **in**  | `id = 0x359e..` |
+| **out** | `list = [ unit-frame, combat-log ]` |
+
+The id selects one listener list out of the map. `BAG_UPDATE`'s list is a different id
+and is never touched — the fire reaches only the subscribers of this exact name.
+
+---
+
+### Stage 4 — walk the listener list
+
+```mermaid
+flowchart LR
+    IN["event fired<br/>(name + payload)"] --> HASH["hash the name"]
+    HASH --> MAP["index the id in the id-to-list map"]
+    MAP --> WALK["walk the listener list"]
+    WALK --> CALL["call each handler"]
+    classDef dim fill:#f4f4f4,stroke:#bbb,color:#888
+    classDef lit fill:#ffe9a8,stroke:#d49a00,stroke-width:3px,color:#000
+    class IN,HASH,MAP,CALL dim
+    class WALK lit
+```
+
+| | |
+|---|---|
+| **in**  | `list = [ unit-frame, combat-log ]` |
+| **out** | two pending calls, each carrying `payload = health=42`; a **busy flag** is raised on this list so any registration during the walk is deferred, not applied in place |
+
+---
+
+### Stage 5 — call each handler
+
+```mermaid
+flowchart LR
+    IN["event fired<br/>(name + payload)"] --> HASH["hash the name"]
+    HASH --> MAP["index the id in the id-to-list map"]
+    MAP --> WALK["walk the listener list"]
+    WALK --> CALL["call each handler"]
+    classDef dim fill:#f4f4f4,stroke:#bbb,color:#888
+    classDef lit fill:#ffe9a8,stroke:#d49a00,stroke-width:3px,color:#000
+    class IN,HASH,MAP,WALK dim
+    class CALL lit
+```
+
+| | |
+|---|---|
+| **in**  | two pending calls with `payload = health=42` |
+| **out** | `unit-frame` redraws the health bar; `combat-log` records the damage; busy flag lowered, deferred queue drained (empty here) |
+
+One named fire became two handler calls. The producer learned nothing about the
+consumers, and the consumers never knew about each other. That decoupling is the whole
+reason the bus exists.
+
+---
 
 ## Where this maps back
 
-- The **map from hashed id → listener list** is the bus's whole structure (chapter:
-  *The Event System*, the "it's a map, not a dispatcher" section).
-- The **busy flag + deferred queue** is the re-entrancy guard (same chapter).
-- The runnable version of this exact flow is [`event_bus.py`](event_bus.py) — run it to
-  watch the same steps print live.
+- The **id to id→list map** is the bus's entire structure (chapter *The Event System*,
+  "it's a map, not a dispatcher").
+- The **busy flag at Stage 4** is the re-entrancy guard: a handler that registers a new
+  listener mid-walk has its change deferred until the walk finishes, so the list being
+  iterated is never mutated underneath the loop.
+- The runnable version that prints these same stages live is
+  [`event_bus.py`](event_bus.py).
 
-*Confidence: the hashed-name → id → listener-list dispatch and the deferral guard are
-`(Certain)`. The per-subscriber invoke internals beyond "call the handler" are out of
-scope here (the architecture is the subject, not the exact calling convention).*
+*Confidence: the name→id hash, the id→listener-list map, and the busy-flag deferral are
+`(Certain)`. What each handler does internally is out of scope — the bus's job ends at
+"call the handler."*

@@ -148,29 +148,37 @@ flowchart LR
 | **in**  | two pending calls, each with `payload` |
 | **out** | `unit-frame` reads `newHealth/maxHealth` and redraws the bar; `combat-log` records the change on `unit`. Busy flag lowered, deferred queue drained (empty here) |
 
-**What "call each handler" actually does.** A registered handler is not re-found by
-name at fire time — registration stored a *reference* to it (a stable handle in the
-script runtime's registry), and the listener list holds that handle `(Certain)`.
-Invoking it means handing control to the script VM: push the handler handle, push the
-payload, and make a protected call so a faulting handler cannot take down the fire loop.
+**What "call each handler" actually does — and where the payload lives.** A registered
+handler is not re-found by name at fire time: registration stored a *reference* to it
+(a stable handle in the runtime's registry), and the listener list holds that handle
+`(Certain)`. Invoking it hands the payload to each listener in turn.
 
-The payload is passed **by reference, not copied** `(Likely)`. The handler receives a
-handle to the same payload object every listener got; it reads fields off it in place.
-Deep-copying an event payload per listener, at this fire rate, would be absurd — and
-nothing in the structure suggests a copy — but note the "by reference" detail is the
-expected pattern for a runtime of this kind, not something pinned to a specific
-instruction here. One consequence of by-reference: if a handler *mutates* the payload,
-later handlers in the same list see the mutation; well-behaved handlers treat it as
-read-only.
+The payload is **not deep-copied per listener, and there is no shared "arena" that fills
+up and resets in bulk.** The client uses one of two self-cleaning schemes depending on
+where the event came from — both verified by tracing the actual code:
 
-The precise invoke routine — the exact calling convention and where the loop lives — is
-the one part of this mechanism left `(Unverified)`: the lookup → list → invoke → drain
-*model* is established, but the invoke function itself was not pinned down. So this
-stage is drawn at its true confidence: *that* each handler is called with the shared
-payload is clear; the exact machinery of the call is not claimed.
+- **Inbound events from the server** (the path that matters for netcode) are copied once
+  out of the receive buffer into a **per-event pooled node** — a fixed-size slot (about
+  0x130 bytes) taken from a boot-wired node pool `(Certain)`. Small payloads (≤256 bytes)
+  live **inline** in the node; larger ones get their own tagged heap block hung off it.
+  Each node is drained and freed **one at a time** — its overflow block released, its slot
+  returned to the pool for reuse — not bulk-reset as a region `(Certain)`. So the lifetime
+  is the node, and the node is recycled, not the whole queue cleared at once.
+- **Interface (script) events** don't allocate a payload region at all: the arguments ride
+  the script VM's own stack and the handler is called through a protected call (so a
+  faulting handler can't take down the fire loop). The VM stack self-cleans per invoke —
+  nothing to free `(Likely)`.
 
-The payload was opaque the whole trip and is read for the first time *here*, by the
-handlers — the bus routed on the name and never looked inside.
+Either way the answer to "pointer or copy?" is: the recv bytes are **copied once** into
+the node (not referenced in place), and from there each handler reads the node by
+**pointer** — no per-listener copy. The node pool, like the client's other allocators, is
+a fixed structure wired once at startup (its handle is zero on disk, lazily initialized) —
+"fixed like everything else," just a pool rather than an arena.
+
+Honest boundary: the innermost script-side invoke loop (the exact instruction that calls
+each Lua handler) sits in control-flow-flattened code and was not walked line-by-line
+`(Unverified)`. That interior does not change the lifetime answer above — the node pooling
+and the copy-out-of-recv are byte-verified; only the final Lua call's exact shape is open.
 
 One named fire became two handler calls. The producer learned nothing about the
 consumers, and the consumers never knew about each other. That decoupling is the whole

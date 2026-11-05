@@ -21,26 +21,18 @@ flowchart LR
     class IN,HASH,MAP,WALK,CALL dim
 ```
 
-**Going in:** a producer fires the event
+**Assumed state:** two handlers have already registered for `UNIT_HEALTH`, so the map
+holds `0x359e.. -> [ unit-frame, combat-log ]`.
+
+**Going in:** a producer fires the event —
 
 ```
 name    = "UNIT_HEALTH"
 payload = { unit: 0xF13000..A2, newHealth: 18500, maxHealth: 20000 }
 ```
 
-The important thing about the payload is that the bus never looks inside it. The bus
-routes on the **name**; the payload is opaque cargo, carried through untouched and
-handed to each handler at the end. So as we light up the stages, watch the **name**
-transform (name → id → list) while the payload just rides along — after this first
-stage we will simply call it `payload (unchanged)`.
-
-Three consumers have already registered — `unit-frame` and `combat-log` on
-`UNIT_HEALTH`, `bag-addon` on `BAG_UPDATE` — so the map already holds:
-
-```
-0x359e..  (UNIT_HEALTH) -> [ unit-frame, combat-log ]
-0xef63..  (BAG_UPDATE)  -> [ bag-addon ]
-```
+The bus routes on the **name**; the payload is opaque cargo it never opens. Watch the
+name transform (name → id → list) while the payload rides along to the handlers.
 
 ---
 
@@ -85,10 +77,10 @@ flowchart LR
 | | |
 |---|---|
 | **in**  | `name = "UNIT_HEALTH"` + `payload` |
-| **out** | `id = 0x359e..` + `payload (unchanged)` |
+| **out** | `id = 0x359e..` + `payload` |
 
 The **name** is hashed once to a fixed integer. From here on the bus routes in integers —
-every later step is an int lookup, never a string compare. The payload is not touched.
+every later step is an int lookup, never a string compare.
 
 ---
 
@@ -108,8 +100,8 @@ flowchart LR
 
 | | |
 |---|---|
-| **in**  | `id = 0x359e..` + `payload (unchanged)` |
-| **out** | `list = [ unit-frame, combat-log ]` + `payload (unchanged)` |
+| **in**  | `id = 0x359e..` + `payload` |
+| **out** | `list = [ unit-frame, combat-log ]` + `payload` |
 
 The id selects one listener list out of the map. `BAG_UPDATE`'s list is a different id
 and is never touched — the fire reaches only the subscribers of this exact name.
@@ -132,8 +124,8 @@ flowchart LR
 
 | | |
 |---|---|
-| **in**  | `list = [ unit-frame, combat-log ]` + `payload (unchanged)` |
-| **out** | two pending calls, each carrying `payload (unchanged)`; a **busy flag** is raised on this list so any registration during the walk is deferred, not applied in place |
+| **in**  | `list = [ unit-frame, combat-log ]` + `payload` |
+| **out** | two pending calls, each carrying `payload`; a **busy flag** is raised on this list so any registration during the walk is deferred, not applied in place |
 
 ---
 
@@ -153,11 +145,32 @@ flowchart LR
 
 | | |
 |---|---|
-| **in**  | two pending calls, each with `payload (unchanged)` |
-| **out** | each handler finally opens the payload: `unit-frame` reads `newHealth/maxHealth` and redraws the bar; `combat-log` records the change on `unit`. Busy flag lowered, deferred queue drained (empty here) |
+| **in**  | two pending calls, each with `payload` |
+| **out** | `unit-frame` reads `newHealth/maxHealth` and redraws the bar; `combat-log` records the change on `unit`. Busy flag lowered, deferred queue drained (empty here) |
 
-Note the payload was opaque for the entire trip and is read for the first time *here*,
-by the handlers — the bus routed on the name and never looked inside.
+**What "call each handler" actually does.** A registered handler is not re-found by
+name at fire time — registration stored a *reference* to it (a stable handle in the
+script runtime's registry), and the listener list holds that handle `(Certain)`.
+Invoking it means handing control to the script VM: push the handler handle, push the
+payload, and make a protected call so a faulting handler cannot take down the fire loop.
+
+The payload is passed **by reference, not copied** `(Likely)`. The handler receives a
+handle to the same payload object every listener got; it reads fields off it in place.
+Deep-copying an event payload per listener, at this fire rate, would be absurd — and
+nothing in the structure suggests a copy — but note the "by reference" detail is the
+expected pattern for a runtime of this kind, not something pinned to a specific
+instruction here. One consequence of by-reference: if a handler *mutates* the payload,
+later handlers in the same list see the mutation; well-behaved handlers treat it as
+read-only.
+
+The precise invoke routine — the exact calling convention and where the loop lives — is
+the one part of this mechanism left `(Unverified)`: the lookup → list → invoke → drain
+*model* is established, but the invoke function itself was not pinned down. So this
+stage is drawn at its true confidence: *that* each handler is called with the shared
+payload is clear; the exact machinery of the call is not claimed.
+
+The payload was opaque the whole trip and is read for the first time *here*, by the
+handlers — the bus routed on the name and never looked inside.
 
 One named fire became two handler calls. The producer learned nothing about the
 consumers, and the consumers never knew about each other. That decoupling is the whole
